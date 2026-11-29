@@ -32,8 +32,12 @@ def main() -> int:
         return 1
 
     base_url = os.environ["QLAR_BASE_URL"].strip().rstrip("/")
-    if not base_url.startswith("https://") and "localhost" not in base_url and "127.0.0.1" not in base_url:
-        print("QLAR_BASE_URL must use https:// outside local testing", file=sys.stderr)
+    if not _base_url_allowed(base_url):
+        print(
+            "QLAR_BASE_URL must use https:// outside local testing (set QLAR_ALLOW_PLAIN_HTTP=true only when "
+            "the control plane is on a private container network, as in Qlar on-premise)",
+            file=sys.stderr,
+        )
         return 1
 
     _configure_logging(os.environ.get("LOG_LEVEL", "INFO"))
@@ -70,6 +74,19 @@ def main() -> int:
             health.shutdown()
         control.close()
     return 0
+
+
+def _base_url_allowed(base_url: str) -> bool:
+    """https://, a loopback address, or plain http:// when the operator opted in explicitly.
+
+    Qlar on-premise runs this worker next to messenger-be on an internal container network
+    (`http://messenger-be:8104/api/email-gateway`): no TLS there, and nothing outside the host
+    can reach it. The opt-in exists for that case only; a public control plane stays https.
+    """
+    if base_url.startswith("https://") or "localhost" in base_url or "127.0.0.1" in base_url:
+        return True
+    allow = os.environ.get("QLAR_ALLOW_PLAIN_HTTP", "").strip().lower() in ("1", "true", "yes")
+    return allow and base_url.startswith("http://")
 
 
 def _configure_logging(level: str) -> None:

@@ -7,8 +7,18 @@ release version and is listed per release.
 
 ## [Unreleased]
 
-## [0.2.0] — unreleased
-<!-- set the release date when tagging -->
+## [0.2.1] — 2026-11-29
+
+Protocol 2 (unchanged). Nothing changes for an on-prem gateway; the release exists for the hosted
+worker of Qlar on-premise.
+
+### Added
+
+- Hosted worker: `QLAR_ALLOW_PLAIN_HTTP=true` admits an `http://` `QLAR_BASE_URL`, for Qlar
+  on-premise, where the worker reaches messenger-be on the install's private container network.
+  Without it, plain HTTP is still refused outside localhost.
+
+## [0.2.0] — 2026-10-30
 
 Protocol 2. The change is additive: the gateway sends the same `/inbound` body as before, with
 `attachments[]` now filled in. **Update Qlar before running this release on a gateway**: a server
