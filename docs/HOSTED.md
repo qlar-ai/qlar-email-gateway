@@ -1,7 +1,9 @@
 # Hosted worker
 
 `qlar-email-hosted-worker` is the Qlar-run process that serves every hosted mailbox. It is not
-for customer premises; there, use the [on-prem gateway](INSTALL.md). Image:
+for a customer's own mailbox server next to Qlar cloud; there, use the [on-prem gateway](INSTALL.md).
+A Qlar on-premise install runs its own copy of this worker (compose service `email-worker`), which
+serves the hosted mailboxes of that install. Image:
 `ghcr.io/qlar-ai/email-hosted-worker`, built from `Dockerfile.hosted`. It has no web surface: it only answers `200 ok` on `WEBSITES_PORT` / `PORT` when the host sets one
 (App Service needs an HTTP answer at start), and listens on nothing otherwise.
 
@@ -16,6 +18,7 @@ Cosmos-encrypted (no Key Vault).
 | `QLAR_BASE_URL` | yes | Control-plane base URL, ends in `/api/email-gateway`; must be `https://` outside local testing | — |
 | `QLAR_WORKER_API_KEY` | yes | Worker key, sent as `X-Internal-Api-Key` | — |
 | `KEY_VAULT_URI` | only for Option A | Azure Key Vault holding the per-mailbox credential secrets. Required only if some registration's `credentialSource` is `keyvault` (absent counts as `keyvault`); a registration whose source needs it while it is unset is skipped with an error | empty |
+| `QLAR_ALLOW_PLAIN_HTTP` | no | `true` admits an `http://` `QLAR_BASE_URL`. Only for a control plane on a private container network, such as Qlar on-premise (`http://messenger-be:8104/api/email-gateway`) | `false` |
 | `STATE_DIR` | no | Root of the per-mailbox state | `/state` |
 | `LOG_LEVEL` | no | Python log level | `INFO` |
 

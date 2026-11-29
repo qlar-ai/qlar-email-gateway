@@ -45,7 +45,7 @@ Every release publishes SHA-256 checksums alongside the artifacts. Check them be
 installing:
 
 ```bash
-sha256sum -c qlar_email_gateway-0.2.0.sha256
+sha256sum -c qlar_email_gateway-0.2.1.sha256
 ```
 
 Docker images are published to `ghcr.io/qlar-ai/email-gateway` and can be pinned by digest.

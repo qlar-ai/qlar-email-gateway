@@ -44,6 +44,34 @@ def test_plain_http_base_url_is_refused(monkeypatch, capsys):
     assert "https" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("value", ["", "false", "0", "no"])
+def test_plain_http_is_refused_without_an_explicit_opt_in(monkeypatch, capsys, value):
+    monkeypatch.setenv("QLAR_BASE_URL", "http://messenger-be:8104/api/email-gateway")
+    monkeypatch.setenv("QLAR_WORKER_API_KEY", "k")
+    monkeypatch.setenv("QLAR_ALLOW_PLAIN_HTTP", value)
+
+    assert cli.main() == 1
+    assert "QLAR_ALLOW_PLAIN_HTTP" in capsys.readouterr().err
+
+
+def test_plain_http_runs_with_the_opt_in(monkeypatch, tmp_path):
+    configure_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("QLAR_BASE_URL", "http://messenger-be:8104/api/email-gateway")
+    monkeypatch.setenv("QLAR_ALLOW_PLAIN_HTTP", "true")
+    FakeController.crash = False
+
+    assert cli.main() == 0
+    assert FakeController.last.kwargs["base_url"] == "http://messenger-be:8104/api/email-gateway"
+
+
+def test_opt_in_never_admits_another_scheme(monkeypatch, capsys):
+    monkeypatch.setenv("QLAR_BASE_URL", "ftp://messenger-be/api/email-gateway")
+    monkeypatch.setenv("QLAR_WORKER_API_KEY", "k")
+    monkeypatch.setenv("QLAR_ALLOW_PLAIN_HTTP", "true")
+
+    assert cli.main() == 1
+
+
 class FakeController:
     def __init__(self, control, **kwargs):
         self.kwargs = kwargs
