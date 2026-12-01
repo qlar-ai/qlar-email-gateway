@@ -7,6 +7,22 @@ release version and is listed per release.
 
 ## [Unreleased]
 
+Protocol 2 (unchanged; the new fields of a poll are additive, and a Qlar that does not know them
+ignores them).
+
+### Added
+
+- A reply whose job was handed out but never answered (a dropped response, a gateway that was
+  killed) is handed out again by a Qlar that supports it: every poll now reports the jobs in flight,
+  and `gateway-jobs.json` beside the state file remembers which ones were already sent (ids and
+  results only), so none is sent twice.
+- Every poll reports the folder's `uidValidity` next to `lastUid`.
+- Hosted worker: a mailbox without local state (a lost volume, another machine) continues after the
+  last email Qlar was given, instead of skipping everything that arrived meanwhile; credentials
+  changed while the refresh command got lost are noticed at the next reconcile; a second worker
+  stands by instead of taking the mailboxes' keys; a worker whose key was replaced enrols anew; the
+  health answer turns into `503 stale` when the reconcile loop hangs.
+
 ## [0.2.1] — 2026-11-29
 
 Protocol 2 (unchanged). Nothing changes for an on-prem gateway; the release exists for the hosted

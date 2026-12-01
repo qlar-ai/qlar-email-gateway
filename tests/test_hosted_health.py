@@ -51,3 +51,15 @@ def test_head_is_answered_without_a_body(server):
 )
 def test_configured_port(environ, expected):
     assert configured_port(environ) == expected
+
+
+def test_a_worker_whose_reconcile_loop_hangs_answers_503():
+    alive = [True]
+    server = start_health_server(0, host="127.0.0.1", alive=lambda: alive[0])
+    try:
+        assert _request(server, "GET", "/")[:2] == (200, b"ok")
+        alive[0] = False
+        assert _request(server, "GET", "/")[:2] == (503, b"stale")
+    finally:
+        server.shutdown()
+        server.server_close()

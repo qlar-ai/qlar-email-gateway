@@ -14,12 +14,14 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from ..audit import AuditLog
 from ..client import Revoked
 from ..config import DEFAULT_POLL_TIMEOUT_SECONDS, EnrollmentState, MailSettings, Settings
+from ..crypto import fingerprint, load_or_create_private_key, public_key_pem
 from ..enroll import EnrollmentCodeRejected, EnrollmentError, enroll
 from ..mailbox import MailboxWatcher
 from ..poll import PollLoop
@@ -105,14 +107,17 @@ class MailboxRuntime:
         settings = self._require_settings()
 
         existing = EnrollmentState.load(settings.state_file)
-        if existing is not None and settings.key_file.exists():
+        if existing is not None and settings.key_file.exists() and not self._key_replaced(settings):
             self.state = existing
+            self._resume(existing)
             return
 
         if self.registration.get("enrolled"):
             # Qlar holds a key for this registration that this machine no longer has (state wiped,
             # or a crash between redeeming the code and saving). Only a rekey makes it enrollable.
-            logger.warning("mailbox %s is enrolled at Qlar but has no local key; rekeying", self.gateway_id)
+            logger.warning(
+                "mailbox %s is enrolled at Qlar but not with a key of this machine; rekeying", self.gateway_id
+            )
             code: str | None = self._control.rekey(self.gateway_id)
         else:
             code = self.registration.get("enrollmentCode")
@@ -129,6 +134,61 @@ class MailboxRuntime:
                 raise
             logger.info("enrolment code for %s was stale; retrying with a fresh one", self.gateway_id)
             self.state = self._redeem(fresh)
+        self._resume(existing)
+
+    def _key_replaced(self, settings: Settings) -> bool:
+        """Whether Qlar holds another key than this machine's: another worker served the mailbox.
+
+        Nothing signed with this key would ever be accepted again, so it has to enrol anew.
+        """
+        expected = str(self.registration.get("fingerprint") or "")
+        if not expected:
+            return False  # a Qlar that does not say, or a row nobody is enrolled for
+        try:
+            key, _ = load_or_create_private_key(settings.key_file)
+            return fingerprint(public_key_pem(key)) != expected
+        except Exception:  # noqa: BLE001 - an unreadable key fails where it always did, on use
+            return False
+
+    def _resume(self, local: EnrollmentState | None) -> None:
+        """Moves the mailbox position to the last one Qlar knows, when that is further.
+
+        A worker without local state (a lost volume, another machine) would otherwise start at the
+        newest email and leave everything that arrived meanwhile unanswered. The position is only
+        usable with the UIDVALIDITY it belongs to; the watcher starts afresh when the folder's
+        differs. Qlar recognises an email it was already given, so a position that is a little
+        behind costs nothing.
+        """
+        state = self.state
+        assert state is not None  # noqa: S101
+        uid, validity = self.registration.get("lastUid"), self.registration.get("uidValidity")
+        known = isinstance(uid, int) and isinstance(validity, int)
+        if local is not None and local.last_uid is not None and local.uid_validity is not None:
+            # Enrolled again on this machine: where it was itself counts too.
+            if not known or (local.uid_validity == validity and local.last_uid > uid):
+                uid, validity, known = local.last_uid, local.uid_validity, True
+        if not known:
+            return
+
+        fresh = state.last_uid is None
+        if not fresh and (state.uid_validity != validity or state.last_uid >= uid):
+            return
+        state.uid_validity, state.last_uid = validity, uid
+        if fresh:
+            # The position already keeps old email out; mail that arrived while nobody was enrolled is
+            # dated before this enrolment and must not be taken for it.
+            state.enrolled_at = self._connected_since(local) or state.enrolled_at
+        state.save(self._require_settings().state_file)
+        logger.info("mailbox %s: continuing after UID %d", self.gateway_id, uid)
+
+    def _connected_since(self, local: EnrollmentState | None) -> str | None:
+        created = self.registration.get("createdAt")
+        if not created:
+            return local.enrolled_at if local is not None else None
+        try:
+            return datetime.fromisoformat(str(created).replace("Z", "+00:00")).isoformat()
+        except ValueError:
+            return None
 
     def _redeem(self, code: str) -> EnrollmentState:
         settings = self._require_settings()

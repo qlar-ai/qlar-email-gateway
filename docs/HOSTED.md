@@ -5,7 +5,9 @@ for a customer's own mailbox server next to Qlar cloud; there, use the [on-prem 
 A Qlar on-premise install runs its own copy of this worker (compose service `email-worker`), which
 serves the hosted mailboxes of that install. Image:
 `ghcr.io/qlar-ai/email-hosted-worker`, built from `Dockerfile.hosted`. It has no web surface: it only answers `200 ok` on `WEBSITES_PORT` / `PORT` when the host sets one
-(App Service needs an HTTP answer at start), and listens on nothing otherwise.
+(App Service needs an HTTP answer at start), and listens on nothing otherwise. The answer turns into
+`503 stale` when the reconcile loop has made no progress for 180 seconds, so it can serve as a liveness
+probe; Qlar being unreachable does not count as no progress.
 
 ## Configuration
 
@@ -34,6 +36,7 @@ Mount a volume at `/state`. Each mailbox gets its own folder named by its gatewa
 ```
 /state/{gatewayId}/gateway-key.pem        identity key
 /state/{gatewayId}/gateway-state.json     enrolment and poll state
+/state/{gatewayId}/gateway-jobs.json      ids and results of the replies sent in the last hour
 /state/{gatewayId}/audit/mail.jsonl       local audit log
 ```
 
@@ -42,6 +45,9 @@ listed), the worker stops it and then deletes its whole `/state/{gatewayId}` fol
 audit log included, once its threads are confirmed dead. If Qlar answers `unknown_gateway` for a
 mailbox it still lists as live (its key was dropped, for example by a re-key), the worker deletes
 that folder and enrols the mailbox again instead of halting it.
+
+A mailbox without a folder (the volume was lost, the worker moved) is enrolled anew and continues after
+the last email Qlar was given, as far as Qlar knows the position (`lastUid` and `uidValidity` of the list).
 
 ## Control plane
 
@@ -59,9 +65,12 @@ scoped to the vault). It never lists, sets or deletes secrets.
 
 ## Operating rules
 
-- **One instance in v1.** Run exactly one worker. It serves at most 200 mailboxes: `MAX_MAILBOXES`
-  is a constant in the code, not an environment variable; registrations beyond it are not served. Two instances against the same registrations
-  would invalidate each other's enrolment codes.
+- **One instance.** Run exactly one worker. It serves at most 200 mailboxes: `MAX_MAILBOXES`
+  is a constant in the code, not an environment variable; registrations beyond it are not served. Every call
+  names the process (`X-Qlar-Worker-Id`) and Qlar serves the registrations to one of them: a second worker is
+  answered `409 {"reason":"lease_held"}`, stops its mailboxes (keeping their state) and stands by. It takes over
+  when the first one stops, or 90 seconds after it went silent. A Qlar before that serves both, and they
+  invalidate each other's enrolment codes.
 - **A 401 or 403 from the control plane stops the worker with exit code 1.** Rotating
   `QLAR_WORKER_API_KEY` therefore needs an ordering: set the new key on the control plane side,
   then restart the worker with it. Until restarted, the old key makes the worker stop.
