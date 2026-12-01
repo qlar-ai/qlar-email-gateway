@@ -1,20 +1,24 @@
 """A one-line HTTP answer for hosts that refuse a container which listens on nothing.
 
 Azure App Service for Containers pings the container over HTTP when it starts and kills it if
-nothing answers. The worker has no web surface of its own, so this serves `200 ok` and nothing
-else: no mailbox, version or state is ever reported.
+nothing answers. The worker has no web surface of its own, so this serves `200 ok`, or `503 stale`
+once the reconcile loop has stopped making progress (a liveness probe then restarts the worker), and
+nothing else: no mailbox, version or state is ever reported.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 log = logging.getLogger("qlar_email_gateway.hosted")
 
 
 class _Handler(BaseHTTPRequestHandler):
+    alive: Callable[[], bool] = staticmethod(lambda: True)
+
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         self._answer(send_body=True)
 
@@ -22,8 +26,9 @@ class _Handler(BaseHTTPRequestHandler):
         self._answer(send_body=False)
 
     def _answer(self, *, send_body: bool) -> None:
-        body = b"ok"
-        self.send_response(200)
+        alive = self.alive()
+        body = b"ok" if alive else b"stale"
+        self.send_response(200 if alive else 503)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -35,9 +40,14 @@ class _Handler(BaseHTTPRequestHandler):
         """Probes arrive every few seconds; they are not worth a log line."""
 
 
-def start_health_server(port: int, host: str = "0.0.0.0") -> ThreadingHTTPServer:  # noqa: S104
-    """Answer `200 ok` to every GET on `port` from a daemon thread. Call `shutdown()` to stop."""
-    server = ThreadingHTTPServer((host, port), _Handler)
+def start_health_server(
+    port: int,
+    host: str = "0.0.0.0",  # noqa: S104
+    alive: Callable[[], bool] = lambda: True,
+) -> ThreadingHTTPServer:
+    """Answer every GET on `port` from a daemon thread. Call `shutdown()` to stop."""
+    handler = type("_BoundHandler", (_Handler,), {"alive": staticmethod(alive)})
+    server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, name="health", daemon=True).start()
     log.info("health listener on port %s", server.server_address[1])

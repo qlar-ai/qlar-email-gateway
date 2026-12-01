@@ -28,6 +28,7 @@ from .api import (
     ControlPlaneRejected,
     ControlPlaneUnreachable,
     CredentialsNotAvailable,
+    LeaseHeld,
 )
 from .credentials import (
     CredentialFormatError,
@@ -40,6 +41,11 @@ from .runtime import MailboxRuntime, build_settings
 logger = logging.getLogger("qlar_email_gateway.hosted.controller")
 
 RECONCILE_SECONDS = 30
+#: While another worker holds the registrations.
+STANDBY_POLL_SECONDS = 5.0
+#: Reconcile progress older than this means the loop hangs. Every network call in it has a shorter
+#: timeout of its own, and an attempt that failed (Qlar away) is progress too.
+STALE_SECONDS = 180.0
 MAX_MAILBOXES = 200
 EXECUTOR_WORKERS = 8
 PROBE_WORKERS = 2
@@ -109,6 +115,11 @@ class HostedController:
         #: read, an enrolment or a join, so a stop is never stuck behind a long start loop.
         self._lock = threading.RLock()
         self._stopped = threading.Event()
+        #: Another worker holds the registrations: nothing runs here until it stops or goes silent.
+        self._standby = False
+        #: The credentials version each runtime was started with.
+        self._credentials_versions: dict[str, str] = {}
+        self._progress_at = clock()
         #: Set when the control plane refused the worker key: a deployment error, so the process ends.
         self.fatal: Exception | None = None
 
@@ -132,6 +143,27 @@ class HostedController:
 
     def stop(self) -> None:
         self._stopped.set()
+
+    def is_alive(self) -> bool:
+        """Whether the reconcile loop still makes progress (the health answer)."""
+        return self._clock() - self._progress_at < STALE_SECONDS
+
+    def _progress(self) -> None:
+        self._progress_at = self._clock()
+
+    def _stand_by(self) -> None:
+        """Another worker was handed the registrations. Stops every mailbox and keeps all local state."""
+        with self._lock:
+            if not self._standby:
+                logger.warning("another worker holds the registrations; standing by")
+            self._standby = True
+            self._pending_restart.clear()
+            runtimes = dict(self.runtimes)
+        for runtime in runtimes.values():
+            runtime.request_stop()
+        for gateway_id in runtimes:
+            self._drop(gateway_id)
+            self._progress()
 
     def _shutdown_runtimes(self) -> None:
         """Tells every runtime to stop at once, then waits for all of them against one deadline.
@@ -178,13 +210,27 @@ class HostedController:
         rows = self._control.list_registrations()
         if self._stopped.is_set():
             return  # stopped while the list was in flight: start nothing
+        self._progress()
 
         with self._lock:
+            if self._standby:
+                logger.info("this worker holds the registrations now")
+                self._standby = False
             desired = self._desired(rows)
             gone = [g for g in self.runtimes if g not in desired]
             left_halted = sorted(self._halted - desired.keys())
             self._halted &= desired.keys()
             self._pending_restart &= desired.keys()
+            # A refresh command that got lost on its way: the credentials changed all the same.
+            for gateway_id, registration in desired.items():
+                version = registration.get("credentialsVersion")
+                if (
+                    version
+                    and gateway_id in self.runtimes
+                    and self._credentials_versions.get(gateway_id) != str(version)
+                ):
+                    logger.info("mailbox %s has newer credentials; restarting it", gateway_id)
+                    self._pending_restart.add(gateway_id)
             restarts = sorted(self._pending_restart)
 
         for gateway_id in gone:
@@ -279,6 +325,7 @@ class HostedController:
         try:
             return self._start_claimed(gateway_id, registration)
         finally:
+            self._progress()
             with self._lock:
                 self._starting.discard(gateway_id)
 
@@ -312,6 +359,7 @@ class HostedController:
         if self._stopped.is_set():
             return False
 
+        self._progress()
         runtime = self._runtime_factory(
             registration, mail, self._base_url, self._state_dir, self._control, self._executor
         )
@@ -324,7 +372,11 @@ class HostedController:
                 if not self._stopped.is_set():
                     runtime.start()
                     self.runtimes[gateway_id] = runtime
+                    self._credentials_versions[gateway_id] = str(registration.get("credentialsVersion") or "")
                     started = True
+        except LeaseHeld:
+            runtime.stop()
+            raise
         except Exception as error:  # noqa: BLE001 - one mailbox must not take the others down
             logger.error(
                 "skipping mailbox %s: could not start (%s: %s)", gateway_id, type(error).__name__, error
@@ -351,6 +403,7 @@ class HostedController:
             try:
                 runtime.stop()
             finally:
+                self._progress()
                 with self._lock:
                     if self._stopping.get(gateway_id) is runtime:
                         del self._stopping[gateway_id]
@@ -548,6 +601,9 @@ class HostedController:
                 backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
 
     def _poll_once(self) -> None:
+        if self._standby:
+            self._stopped.wait(STANDBY_POLL_SECONDS)
+            return
         command = self._control.poll()
         if command is not None:
             self.handle_command(command)
@@ -556,6 +612,10 @@ class HostedController:
         """Runs one loop step. False means back off; nothing but a refused key ends the loop."""
         try:
             step()
+            return True
+        except LeaseHeld:
+            # Not a failure: look again at the normal pace.
+            self._stand_by()
             return True
         except ControlPlaneAuthError as error:
             logger.critical("the control plane refused the worker key (%s); stopping", error)
@@ -567,6 +627,9 @@ class HostedController:
             logger.error("%s: the control plane refused the request (%s)", name, error)
         except Exception:
             logger.exception("%s failed unexpectedly", name)
+        finally:
+            if name == "reconcile":
+                self._progress()
         return False
 
     def _sleep_with_jitter(self, seconds: float) -> None:

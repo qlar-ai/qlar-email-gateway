@@ -6,9 +6,11 @@ import json
 import logging
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from conftest import PASSWORD, Harness
 
 from qlar_email_gateway.sender import SmtpSendError
+from qlar_email_gateway.sent_jobs import SentJobs
 
 
 def test_send_email_happy_path_posts_ok_result(harness):
@@ -148,3 +150,72 @@ def test_audit_never_contains_password(harness, caplog):
     assert PASSWORD not in audit_text
     assert PASSWORD not in caplog.text
     assert all(PASSWORD not in json.dumps(payload) for _, payload in harness.posts)
+
+
+def test_poll_reports_the_position_and_the_jobs_being_worked_on(harness):
+    harness.loop.state.last_uid, harness.loop.state.uid_validity = 41, 7
+    harness.loop._in_flight = ["job_a"]
+    harness.poll_answer = (204, {})
+
+    harness.loop._poll_once()
+
+    path, body = next(post for post in harness.posts if post[0] == "/jobs/poll")
+    assert (body["lastUid"], body["uidValidity"], body["inFlight"]) == (41, 7, ["job_a"])
+
+
+def test_job_handed_out_again_is_not_sent_again_and_its_result_is(harness):
+    harness.loop._run_job(harness.job())
+    harness.loop._run_job(harness.job())
+
+    assert len(harness.sent) == 1
+    first, second = harness.results()
+    assert second == first
+    assert harness.audit()[-1]["status"] == "duplicate_job"
+
+
+def test_job_this_gateway_was_killed_in_the_middle_of_is_not_sent_again_after_a_restart(harness):
+    class Killed(BaseException):
+        pass
+
+    def killed(mail, job):
+        raise Killed
+
+    working, harness.loop._send = harness.loop._send, killed
+    with pytest.raises(Killed):
+        harness.loop._run_job(harness.job())
+    assert harness.results() == []
+    harness.loop._send = working
+
+    harness.loop._sent_jobs = SentJobs(harness.loop._sent_jobs._path)  # what a restart reads
+    harness.loop._run_job(harness.job())
+
+    assert harness.sent == []
+    assert harness.results()[-1]["error"]["code"] == "outcome_unknown"
+
+
+def test_failed_job_handed_out_again_reports_the_same_failure(harness):
+    harness.send_outcome = SmtpSendError("auth", "535", "SMTP login refused")
+    harness.loop._run_job(harness.job())
+    harness.send_outcome = None
+    harness.loop._run_job(harness.job())
+
+    assert [r["error"]["code"] for r in harness.results()] == ["535", "535"]
+
+
+def test_sent_jobs_keep_no_addresses_and_forget_old_ones(tmp_path):
+    now = [1000.0]
+    jobs = SentJobs(tmp_path / "gateway-jobs.json", clock=lambda: now[0])
+    jobs.started("job_1")
+    now[0] += 3601
+    jobs.finished("job_2", {"status": "ok"})
+
+    assert jobs.find("job_1") is None
+    assert jobs.find("job_2")["result"] == {"status": "ok"}
+    assert set(json.loads((tmp_path / "gateway-jobs.json").read_text())) == {"job_2"}
+
+
+def test_unreadable_sent_jobs_never_stop_a_reply(harness):
+    harness.loop._sent_jobs._path.write_text("{half")
+    harness.loop._run_job(harness.job())
+
+    assert len(harness.sent) == 1

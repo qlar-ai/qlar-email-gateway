@@ -62,7 +62,7 @@ def main() -> int:
     health = None
     port = configured_port(os.environ)
     if port is not None:
-        health = start_health_server(port)
+        health = start_health_server(port, alive=controller.is_alive)
 
     try:
         controller.run_forever()
@@ -72,6 +72,8 @@ def main() -> int:
     finally:
         if health is not None:
             health.shutdown()
+        # Only now: no mailbox of this process runs any more.
+        control.release_lease()
         control.close()
     return 0
 

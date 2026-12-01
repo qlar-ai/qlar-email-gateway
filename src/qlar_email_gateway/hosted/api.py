@@ -6,6 +6,7 @@ gateway speaks: this process runs inside Qlar, next to the service it talks to.
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 import httpx
@@ -16,6 +17,9 @@ POLL_WAIT_SECONDS = 25
 POLL_TIMEOUT_SECONDS = 40.0
 REQUEST_TIMEOUT_SECONDS = 30.0
 API_KEY_HEADER = "X-Internal-Api-Key"  # noqa: S105 - a header name, not a secret
+#: Names this process. Qlar serves the registrations to one worker at a time; a Qlar that predates
+#: that ignores the header.
+WORKER_ID_HEADER = "X-Qlar-Worker-Id"
 
 
 class ControlPlaneAuthError(Exception):
@@ -38,6 +42,10 @@ class ControlPlaneRejected(Exception):
         self.status = status
 
 
+class LeaseHeld(Exception):
+    """Another worker holds the registrations: stand by until it stops or goes silent."""
+
+
 class ControlPlaneClient:
     def __init__(
         self,
@@ -46,10 +54,15 @@ class ControlPlaneClient:
         *,
         verify_tls: bool = True,
         transport: httpx.BaseTransport | None = None,
+        worker_id: str | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        # Per process, not per machine or state folder: two workers sharing either are still two.
+        self.worker_id = worker_id or uuid.uuid4().hex
         self._http = httpx.Client(
-            headers={API_KEY_HEADER: api_key}, verify=verify_tls, transport=transport
+            headers={API_KEY_HEADER: api_key, WORKER_ID_HEADER: self.worker_id},
+            verify=verify_tls,
+            transport=transport,
         )
 
     def close(self) -> None:
@@ -77,6 +90,13 @@ class ControlPlaneClient:
         response = self._send("POST", f"/hosted/registrations/{gateway_id}/rekey", json={})
         return str(response.json()["enrollmentCode"])
 
+    def release_lease(self) -> None:
+        """Lets another worker take over at once. Best effort: the lease lapses on its own."""
+        try:
+            self._send("POST", "/hosted/lease/release", json={}, timeout=5.0)
+        except (ControlPlaneAuthError, ControlPlaneUnreachable, ControlPlaneRejected, LeaseHeld):
+            pass  # a Qlar without leases answers 404
+
     def fetch_credentials(self, gateway_id: str) -> str:
         """The mailbox credential JSON as raw text. Never logged; the caller parses it."""
         path = f"/hosted/registrations/{gateway_id}/credentials"
@@ -101,6 +121,16 @@ class ControlPlaneClient:
             )
         if response.status_code >= 500:
             raise ControlPlaneUnreachable(f"HTTP {response.status_code} from {path}")
+        if response.status_code == 409 and _reason(response) == "lease_held":
+            raise LeaseHeld(f"another worker holds the registrations ({path})")
         if response.status_code >= 400:
             raise ControlPlaneRejected(response.status_code, f"{method} {path}")
         return response
+
+
+def _reason(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    return str(body.get("reason", "")) if isinstance(body, dict) else ""

@@ -12,6 +12,7 @@ from qlar_email_gateway.hosted.api import (
     ControlPlaneRejected,
     ControlPlaneUnreachable,
     CredentialsNotAvailable,
+    LeaseHeld,
 )
 from qlar_email_gateway.hosted.controller import (
     MAX_MAILBOXES,
@@ -942,3 +943,128 @@ def test_no_password_in_any_log_record_or_message(tmp_path, caplog):
     assert running(controller) == {"ok"}
     text = "\n".join(r.getMessage() + str(r.exc_info) + str(r.args) for r in caplog.records)
     assert "TOP-SECRET-PW" not in text
+
+
+# -- another worker holds the registrations -----------------------------------------------------
+
+
+def test_lease_lost_stops_every_mailbox_and_keeps_its_state_then_takes_over_again(tmp_path):
+    control = FakeControl([row("a"), row("b")])
+    controller = make_controller(control, tmp_path)
+    controller._attempt("reconcile", controller.reconcile_once)
+    state = make_state(tmp_path, "a")
+
+    control.list_error = LeaseHeld("w2")
+    assert controller._attempt("reconcile", controller.reconcile_once) is True  # not a failure
+    assert running(controller) == set()
+    assert controller.runtimes == {}
+    assert (state / "gateway-key.pem").exists()
+    assert all(r.mail is None for r in FakeRuntime.created)
+
+    control.list_error = None
+    controller._attempt("reconcile", controller.reconcile_once)
+    assert running(controller) == {"a", "b"}
+    assert (state / "gateway-key.pem").exists()
+
+
+def test_standing_by_takes_no_commands(tmp_path, monkeypatch):
+    control = FakeControl([row("a")])
+    controller = make_controller(control, tmp_path)
+    monkeypatch.setattr("qlar_email_gateway.hosted.controller.STANDBY_POLL_SECONDS", 0)
+    control.poll_error = LeaseHeld("w2")
+    assert controller._attempt("control poll", controller._poll_once) is True
+
+    control.poll_error = AssertionError("polled while standing by")
+    assert controller._attempt("control poll", controller._poll_once) is True
+
+
+def test_lease_lost_while_starting_a_mailbox_stands_by(tmp_path, monkeypatch):
+    control = FakeControl([row("a"), row("b")])
+    controller = make_controller(control, tmp_path)
+
+    def refuse(self):
+        if self.gateway_id == "b":
+            raise LeaseHeld("w2")
+
+    monkeypatch.setattr(FakeRuntime, "ensure_enrolled", refuse)
+    controller._attempt("reconcile", controller.reconcile_once)
+
+    assert running(controller) == set()
+
+
+# -- a refresh command that got lost --------------------------------------------------------------
+
+
+def test_newer_credentials_version_restarts_the_mailbox_once(tmp_path):
+    control = FakeControl([row("a") | {"credentialsVersion": "v1"}, row("b")])
+    controller = make_controller(control, tmp_path)
+    controller.reconcile_once()
+    controller.reconcile_once()
+    assert len(FakeRuntime.created) == 2
+
+    control.rows = [row("a") | {"credentialsVersion": "v2"}, row("b")]
+    controller.reconcile_once()
+    controller.reconcile_once()
+
+    assert [r.gateway_id for r in FakeRuntime.created] == ["a", "b", "a"]
+    assert running(controller) == {"a", "b"}
+
+
+def test_version_already_applied_by_the_command_does_not_restart_again(tmp_path):
+    control = FakeControl([row("a") | {"credentialsVersion": "v1"}])
+    controller = make_controller(control, tmp_path)
+    controller.reconcile_once()
+    control.rows = [row("a") | {"credentialsVersion": "v2"}]
+    controller.handle_command({"type": "refresh_credentials", "gatewayId": "a"})
+    controller.reconcile_once()
+
+    assert len(FakeRuntime.created) == 2
+
+
+def test_a_list_without_versions_restarts_nothing(tmp_path):
+    control = FakeControl([row("a") | {"credentialsVersion": "v1"}])
+    controller = make_controller(control, tmp_path)
+    controller.reconcile_once()
+    control.rows = [row("a") | {"credentialsVersion": None}]
+    controller.reconcile_once()
+
+    assert len(FakeRuntime.created) == 1
+
+
+def test_refresh_whose_restart_failed_is_tried_again(tmp_path):
+    broken = [False]
+
+    def fetch(vault_uri, secret_name):
+        if broken[0]:
+            raise RuntimeError("vault down")
+        return fake_fetch(vault_uri, secret_name)
+
+    control = FakeControl([row("a") | {"credentialsVersion": "v1"}])
+    controller = make_controller(control, tmp_path, fetch=fetch)
+    controller.reconcile_once()
+    control.rows = [row("a") | {"credentialsVersion": "v2"}]
+    broken[0] = True
+    controller.reconcile_once()
+    assert running(controller) == set()
+    broken[0] = False
+    controller.reconcile_once()
+    assert running(controller) == {"a"}
+
+
+# -- health -----------------------------------------------------------------------------------------
+
+
+def test_alive_while_reconcile_makes_progress_also_when_qlar_is_away(tmp_path):
+    now = [0.0]
+    control = FakeControl([row("a")])
+    controller = make_controller(control, tmp_path, clock=lambda: now[0])
+    assert controller.is_alive()
+
+    now[0] = 170
+    control.list_error = ControlPlaneUnreachable("down")
+    controller._attempt("reconcile", controller.reconcile_once)
+    now[0] = 340
+    assert controller.is_alive()
+    controller._attempt("control poll", lambda: None)  # the other loop says nothing about this one
+    now[0] = 360
+    assert not controller.is_alive()

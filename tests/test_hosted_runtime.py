@@ -7,6 +7,7 @@ import pytest
 
 from qlar_email_gateway.client import Deleted
 from qlar_email_gateway.config import EnrollmentState, MailSettings
+from qlar_email_gateway.crypto import fingerprint, load_or_create_private_key, public_key_pem
 from qlar_email_gateway.enroll import EnrollmentCodeRejected, EnrollmentError
 from qlar_email_gateway.hosted import runtime as runtime_module
 from qlar_email_gateway.hosted.runtime import GatewayAuditLog, MailboxRuntime, build_settings
@@ -253,3 +254,98 @@ def test_stop_drops_credentials(tmp_path, fakes):
     runtime.stop()
 
     assert runtime.mail is None and runtime.settings is None
+
+
+# -- a worker without local state goes on where Qlar knows the mailbox was -----------------------
+
+
+CREATED = "2026-11-01T00:00:00Z"
+
+
+def listed(**extra):
+    return {
+        "gatewayId": "egw_1",
+        "enrolled": True,
+        "enrollmentCode": None,
+        "lastUid": 41,
+        "uidValidity": 7,
+        "createdAt": CREATED,
+        **extra,
+    }
+
+
+def saved(tmp_path) -> EnrollmentState:
+    state = EnrollmentState.load(tmp_path / "egw_1" / "gateway-state.json")
+    assert state is not None
+    return state
+
+
+def test_rekey_starts_at_the_position_qlar_knows(tmp_path):
+    runtime = make_runtime(tmp_path, listed(), FakeControl(), FakeEnroll())
+
+    runtime.ensure_enrolled()
+
+    state = saved(tmp_path)
+    assert (state.uid_validity, state.last_uid) == (7, 41)
+    # Mail that arrived meanwhile is dated before this enrolment and must not be filtered for it.
+    assert state.enrolled_at == "2026-11-01T00:00:00+00:00"
+    assert runtime.state is not None and runtime.state.last_uid == 41
+
+
+@pytest.mark.parametrize(
+    "missing", [{"lastUid": None}, {"uidValidity": None}, {"lastUid": None, "uidValidity": None}]
+)
+def test_without_a_usable_position_it_starts_at_the_newest_email_as_ever(tmp_path, missing):
+    runtime = make_runtime(tmp_path, listed(**missing), FakeControl(), FakeEnroll())
+
+    runtime.ensure_enrolled()
+
+    assert runtime.state is not None
+    assert (runtime.state.last_uid, runtime.state.enrolled_at) == (None, "now")
+
+
+def test_an_older_qlar_lists_no_position_at_all(tmp_path):
+    runtime = make_runtime(tmp_path, {"gatewayId": "egw_1", "enrolled": True}, FakeControl(), FakeEnroll())
+
+    runtime.ensure_enrolled()
+
+    assert runtime.state is not None and runtime.state.last_uid is None
+
+
+@pytest.mark.parametrize(
+    ("local", "expected"),
+    [((7, 30), 41), ((7, 50), 50), ((6, 30), 30)],
+    ids=["restored from an old backup", "local state is ahead", "another uidvalidity"],
+)
+def test_existing_state_only_ever_moves_forward(tmp_path, local, expected):
+    write_local_enrollment(tmp_path)
+    path = tmp_path / "egw_1" / "gateway-state.json"
+    data = json.loads(path.read_text())
+    path.write_text(json.dumps(data | {"uidValidity": local[0], "lastUid": local[1]}))
+    control = FakeControl()
+    runtime = make_runtime(tmp_path, listed(), control, FakeEnroll())
+
+    runtime.ensure_enrolled()
+
+    assert saved(tmp_path).last_uid == expected
+    assert saved(tmp_path).enrolled_at == "now"
+    assert control.rekeyed == []
+
+
+def test_a_key_another_worker_replaced_is_enrolled_anew_at_the_furthest_position(tmp_path):
+    write_local_enrollment(tmp_path)
+    folder = tmp_path / "egw_1"
+    (folder / "gateway-key.pem").unlink()
+    key, _ = load_or_create_private_key(folder / "gateway-key.pem")
+    mine = fingerprint(public_key_pem(key))
+    state = json.loads((folder / "gateway-state.json").read_text())
+    (folder / "gateway-state.json").write_text(json.dumps(state | {"uidValidity": 7, "lastUid": 45}))
+
+    control = FakeControl()
+    make_runtime(tmp_path, listed(fingerprint=mine), control, FakeEnroll()).ensure_enrolled()
+    assert control.rekeyed == []
+
+    runtime = make_runtime(tmp_path, listed(fingerprint="AA:BB"), control, FakeEnroll())
+    runtime.ensure_enrolled()
+    assert control.rekeyed == ["egw_1"]
+    assert runtime.state is not None and runtime.state.last_uid == 45

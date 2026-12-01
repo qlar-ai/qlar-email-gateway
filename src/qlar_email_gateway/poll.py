@@ -35,11 +35,13 @@ from .client import (
     Revoked,
     stop_reason,
 )
-from .config import MAX_CONCURRENT_JOBS, EnrollmentState, Settings
+from .config import MAX_CONCURRENT_JOBS, STATE_LOCK, EnrollmentState, Settings
 from .crypto import load_or_create_private_key, verify_job
 from .job_attachments import fetch_job_attachments
 from .send_guard import SendGuard
 from .sender import SmtpSendError, send_reply
+from .sent_jobs import FILE_NAME as SENT_JOBS_FILE
+from .sent_jobs import SentJobs
 from .status import MailboxStatus
 
 logger = logging.getLogger("qlar_email_gateway.poll")
@@ -101,7 +103,10 @@ class PollLoop:
         #: Set when Qlar told the loop to stop for good, so the caller can tell a deletion (clear
         #: the state, enrol again) from a revocation (leave everything for a human to look at).
         self.stopped_by: Revoked | None = None
-        self._in_flight = 0
+        self._sent_jobs = SentJobs(settings.state_file.with_name(SENT_JOBS_FILE))
+        #: The jobs being worked on, reported with every poll: one Qlar handed out that is neither
+        #: here nor answered was lost on the way, and Qlar hands it out again.
+        self._in_flight: list[str] = []
         self._in_flight_lock = threading.Lock()
         # A caller running many loops in one process (the hosted worker) hands in one shared pool;
         # then this loop must not shut it down, and still waits for its own in-flight jobs.
@@ -185,11 +190,17 @@ class PollLoop:
         logger.info("job loop stopped")
 
     def _poll_once(self) -> dict[str, Any] | None:
+        with STATE_LOCK:
+            last_uid, uid_validity = self.state.last_uid, self.state.uid_validity
+        with self._in_flight_lock:
+            in_flight = list(self._in_flight)
         payload = {
             "version": __version__,
             "protocol": PROTOCOL_VERSION,
             "mailboxStatus": self.status.get(),
-            "lastUid": self.state.last_uid,
+            "lastUid": last_uid,
+            "uidValidity": uid_validity,
+            "inFlight": in_flight,
             "maxWaitSeconds": self.settings.poll_timeout_seconds,
         }
 
@@ -245,7 +256,7 @@ class PollLoop:
 
     def _dispatch(self, job: dict[str, Any]) -> None:
         with self._in_flight_lock:
-            self._in_flight += 1
+            self._in_flight.append(str(job["jobId"]))
         self._pool.submit(self._run_and_release, job)
 
     def _run_and_release(self, job: dict[str, Any]) -> None:
@@ -253,7 +264,7 @@ class PollLoop:
             self._run_job(job)
         finally:
             with self._in_flight_lock:
-                self._in_flight -= 1
+                self._in_flight.remove(str(job["jobId"]))
 
     def _run_job(self, job: dict[str, Any]) -> None:
         job_id = str(job.get("jobId"))
@@ -290,6 +301,23 @@ class PollLoop:
         job_id = str(job["jobId"])
         recipients = [str(address) for address in job.get("to") or []]
 
+        if (earlier := self._sent_jobs.find(job_id)) is not None:
+            # Handed out again because its result never arrived. Sent at most once: a job this gateway
+            # was stopped in the middle of may have gone out.
+            logger.warning("reply %s was handed out again; it is not sent again", job_id)
+            reason = "already handled" if earlier["result"] else "outcome unknown"
+            self._audit_job(job, "duplicate_job", reason=reason)
+            self._send_result(
+                job_id,
+                earlier["result"]
+                or _error(
+                    "internal",
+                    "outcome_unknown",
+                    "the gateway stopped while sending this reply; it was not sent again",
+                ),
+            )
+            return
+
         refusal = self.guard.check(recipients)
         if refusal is not None:
             logger.warning("reply %s refused by the send guard: %s", job_id, refusal)
@@ -297,6 +325,7 @@ class PollLoop:
             self._send_result(job_id, _error("rejected", refusal, _GUARD_MESSAGES.get(refusal, refusal)))
             return
 
+        self._sent_jobs.started(job_id)
         try:
             if job.get("attachments"):
                 # After the guard (a refused reply fetches nothing); before sending. A picture that
@@ -312,14 +341,16 @@ class PollLoop:
             self._audit_job(
                 job, "send_failed", reason=f"{error.category} {error.code}".strip(), started=started
             )
-            self._send_result(job_id, _error(error.category, error.code, str(error)))
+            failure = _error(error.category, error.code, str(error))
+            self._sent_jobs.finished(job_id, failure)
+            self._send_result(job_id, failure)
             return
 
         self.guard.record_send(recipients[0])
         self._audit_job(job, "sent", message_id=message_id, started=started)
-        self._send_result(
-            job_id, {"status": "ok", "sentMessageId": message_id, "durationMs": _elapsed_ms(started)}
-        )
+        result = {"status": "ok", "sentMessageId": message_id, "durationMs": _elapsed_ms(started)}
+        self._sent_jobs.finished(job_id, result)
+        self._send_result(job_id, result)
 
     def _run_test_connection(self, job: dict[str, Any], started: float) -> None:
         job_id = str(job["jobId"])
@@ -373,7 +404,7 @@ class PollLoop:
 
     def _current_in_flight(self) -> int:
         with self._in_flight_lock:
-            return self._in_flight
+            return len(self._in_flight)
 
     def _sleep_with_jitter(self, seconds: float) -> None:
         # Jitter so that a fleet of gateways reconnecting after a Qlar deployment does not arrive

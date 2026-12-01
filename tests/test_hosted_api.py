@@ -11,6 +11,7 @@ from qlar_email_gateway.hosted.api import (
     ControlPlaneRejected,
     ControlPlaneUnreachable,
     CredentialsNotAvailable,
+    LeaseHeld,
 )
 
 
@@ -159,3 +160,43 @@ def test_fetch_credentials_other_4xx_is_rejected():
 
     with pytest.raises(ControlPlaneRejected):
         client.fetch_credentials("egw_1")
+
+
+def test_every_call_names_the_worker_and_two_processes_differ():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers["X-Qlar-Worker-Id"])
+        return httpx.Response(204 if request.url.path.endswith("/poll") else 200, json={})
+
+    client = make_client(handler)
+    client.list_registrations()
+    client.poll()
+
+    assert seen == [client.worker_id] * 2
+    assert 0 < len(client.worker_id) <= 64
+    assert make_client(handler).worker_id != client.worker_id
+
+
+def test_lease_held_is_its_own_answer_and_another_409_is_not():
+    held = make_client(lambda request: httpx.Response(409, json={"reason": "lease_held"}))
+    for call in (held.list_registrations, held.poll, lambda: held.rekey("egw_1")):
+        with pytest.raises(LeaseHeld):
+            call()
+
+    other = make_client(lambda request: httpx.Response(409, text="conflict"))
+    with pytest.raises(ControlPlaneRejected):
+        other.list_registrations()
+
+
+@pytest.mark.parametrize("status", [200, 403, 404, 500])
+def test_release_lease_never_raises_also_on_a_qlar_without_leases(status):
+    paths = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(status, json={})
+
+    make_client(handler).release_lease()
+
+    assert paths == ["/api/email-gateway/hosted/lease/release"]

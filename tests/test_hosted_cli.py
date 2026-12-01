@@ -86,6 +86,9 @@ class FakeController:
     def stop(self):
         self.stopped = True
 
+    def is_alive(self):
+        return True
+
 
 def configure_env(monkeypatch, tmp_path):
     monkeypatch.setenv("QLAR_BASE_URL", "https://q/api/email-gateway")
@@ -94,6 +97,10 @@ def configure_env(monkeypatch, tmp_path):
     monkeypatch.setenv("STATE_DIR", str(tmp_path))
     monkeypatch.setattr(cli, "HostedController", FakeController)
     monkeypatch.setattr(cli.signal, "signal", lambda *args: None)
+    # The real one calls the control plane, which is not there.
+    released: list[str] = []
+    monkeypatch.setattr(cli.ControlPlaneClient, "release_lease", lambda self: released.append(self.worker_id))
+    return released
 
 
 def test_main_runs_controller_and_exits_zero(monkeypatch, tmp_path):
@@ -106,10 +113,20 @@ def test_main_runs_controller_and_exits_zero(monkeypatch, tmp_path):
 
 
 def test_main_exits_one_on_crash(monkeypatch, tmp_path):
-    configure_env(monkeypatch, tmp_path)
+    released = configure_env(monkeypatch, tmp_path)
     FakeController.crash = True
 
     assert cli.main() == 1
+    assert len(released) == 1  # another worker may take over at once
+
+
+def test_the_lease_is_released_only_after_the_worker_stopped(monkeypatch, tmp_path):
+    released = configure_env(monkeypatch, tmp_path)
+    FakeController.crash = False
+    monkeypatch.setattr(FakeController, "run_forever", lambda self: released.append("ran"))
+
+    assert cli.main() == 0
+    assert released[0] == "ran" and len(released) == 2
 
 
 def test_signal_handlers_installed_once_and_stop_the_controller(monkeypatch, tmp_path):
@@ -162,10 +179,14 @@ def test_listener_starts_on_the_host_port_and_stops_with_the_worker(monkeypatch,
         def shutdown(self):
             events.append("shutdown")
 
-    monkeypatch.setattr(cli, "start_health_server", lambda port: events.append(port) or FakeServer())
+    monkeypatch.setattr(
+        cli,
+        "start_health_server",
+        lambda port, alive: events.extend([port, alive()]) or FakeServer(),
+    )
 
     assert cli.main() == 0
-    assert events == [8080, "shutdown"]
+    assert events == [8080, True, "shutdown"]
 
 
 def test_listener_is_stopped_even_when_the_worker_crashes(monkeypatch, tmp_path):
@@ -178,7 +199,7 @@ def test_listener_is_stopped_even_when_the_worker_crashes(monkeypatch, tmp_path)
         def shutdown(self):
             events.append("shutdown")
 
-    monkeypatch.setattr(cli, "start_health_server", lambda port: FakeServer())
+    monkeypatch.setattr(cli, "start_health_server", lambda port, alive: FakeServer())
 
     assert cli.main() == 1
     assert events == ["shutdown"]
