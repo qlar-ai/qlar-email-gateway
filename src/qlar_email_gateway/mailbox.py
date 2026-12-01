@@ -40,7 +40,7 @@ from . import status as mailbox_status
 from .attachments import collect_attachments, upload_all
 from .audit import AuditLog
 from .client import QlarRejected, QlarUnreachable, Revoked, stop_reason
-from .config import EnrollmentState, MailSettings, Settings
+from .config import STATE_LOCK, EnrollmentState, MailSettings, Settings
 from .extract import build_inbound_payload
 from .filters import filter_reason
 from .send_guard import SendGuard, utcnow
@@ -283,8 +283,9 @@ class MailboxWatcher:
 
         if self.state.last_uid is None or self.state.uid_validity != uid_validity:
             previous = self.state.uid_validity
-            self.state.uid_validity = uid_validity
-            self.state.last_uid = uid_next - 1
+            with STATE_LOCK:  # the poll reports the two together
+                self.state.uid_validity = uid_validity
+                self.state.last_uid = uid_next - 1
             self._save_state()
             self.audit.record(
                 status="uidvalidity_reset",

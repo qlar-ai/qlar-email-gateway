@@ -222,12 +222,18 @@ gateway at a time.
   "protocol": 2,
   "mailboxStatus": "ok",
   "lastUid": 4182,
+  "uidValidity": 1700000000,
+  "inFlight": ["job_01J9..."],
   "maxWaitSeconds": 25
 }
 ```
 
 `mailboxStatus` is `ok`, `auth_failed`, `unreachable` or `idle_unsupported`; `lastUid` is the
-highest IMAP UID already forwarded. Every poll refreshes the gateway's `lastSeenAt`; a gateway
+highest IMAP UID already forwarded and `uidValidity` the folder's UIDVALIDITY it belongs to (after
+0.2.1; `null` before the first connection). `inFlight` (after 0.2.1) lists the jobs the gateway is
+working on: one Qlar handed out more than a minute ago that is neither listed nor answered is handed
+out again, and the gateway recognises one it already sent. Without `inFlight` every job is handed out
+once. Every poll refreshes the gateway's `lastSeenAt`; a gateway
 is shown **online** when it polled within the last **90 seconds**.
 
 | Status | Meaning |
