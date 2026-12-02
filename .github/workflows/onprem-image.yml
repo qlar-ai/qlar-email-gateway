@@ -1,0 +1,96 @@
+# Builds the hosted mailbox worker of Qlar on-premise installs (Dockerfile.hosted, service `email-worker`) and pushes it
+# where those installs pull their images from (qlar-onprem docs/images-and-ci.md):
+#
+#   push to main      -> acrpusakadev.azurecr.io/onprem/email-worker:<run number> and :latest  (GitHub environment "dev")
+#   version tag v*    -> acrpusakaprod.azurecr.io/onprem/email-worker:<version> and :latest   (GitHub environment "prod")
+#                        and the same tags in acrqlaronprem.azurecr.io (public, anonymous pull: the customers' registry)
+#
+# This repository has no dev branch: main is what Qlar development runs, and a release tag is what production runs,
+# so the production image follows docs/RELEASING.md (Qlar production first, then the tag). release.yml publishes the
+# self-hosted gateway on the same tag (ghcr.io).
+#
+# Azure sign-in is OIDC with the environment's managed identity (vars.AZURE_CLIENT_ID: id-github-email-gateway-{dev,prod},
+# federated to this repository's environments). It has AcrPush on acrpusakadev (dev), resp. acrpusakaprod and
+# acrqlaronprem (prod). The "prod" environment accepts only v* tags. Never push anything but onprem/* to acrqlaronprem:
+# anonymous pull applies to the whole registry.
+
+name: On-premise image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "src/**"
+      - "pyproject.toml"
+      - "Dockerfile.hosted"
+      - ".dockerignore"
+      - ".github/workflows/onprem-image.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: onprem-image-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: Build and push (${{ github.ref_type == 'tag' && 'prod' || 'dev' }})
+    runs-on: ubuntu-latest
+    if: github.ref_type == 'tag' || github.ref_name == 'main'
+    environment: ${{ github.ref_type == 'tag' && 'prod' || 'dev' }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      IMAGE: onprem/email-worker
+      REGISTRIES: ${{ github.ref_type == 'tag' && 'acrpusakaprod acrqlaronprem' || 'acrpusakadev' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/qlar_email_gateway/__init__.py)
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if [ "${{ github.ref_type }}" = tag ]; then
+            [ "${GITHUB_REF_NAME#v}" = "$version" ] || { echo "::error::tag $GITHUB_REF_NAME does not match __version__ $version"; exit 1; }
+            echo "TAG=$version" >> "$GITHUB_ENV"
+          else
+            echo "TAG=${{ github.run_number }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build
+        run: >
+          docker build -f Dockerfile.hosted
+          --label org.opencontainers.image.revision=${{ github.sha }}
+          --label org.opencontainers.image.version=$VERSION
+          -t "$IMAGE:$TAG" .
+
+      # The worker must start and answer on its health port before the image is pushed anywhere. Its control plane is
+      # not there, so it only has to come up and keep answering.
+      - name: Smoke test
+        run: |
+          docker run -d --name ew -p 8080:8080 -e PORT=8080 -e QLAR_BASE_URL=http://127.0.0.1:9/api/email-gateway \
+            -e QLAR_ALLOW_PLAIN_HTTP=true -e QLAR_WORKER_API_KEY=smoke "$IMAGE:$TAG"
+          for i in $(seq 1 30); do curl -fsS http://localhost:8080/ && break; sleep 1; done
+          curl -fsS http://localhost:8080/ | grep -qx ok || { docker logs ew; exit 1; }
+          docker rm -f ew
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Push
+        run: |
+          for registry in $REGISTRIES; do
+            az acr login -n "$registry"
+            for tag in "$TAG" latest; do
+              docker tag "$IMAGE:$TAG" "$registry.azurecr.io/$IMAGE:$tag"
+              docker push "$registry.azurecr.io/$IMAGE:$tag"
+            done
+            echo "pushed $registry.azurecr.io/$IMAGE:$TAG (+ latest), version $VERSION"
+          done
