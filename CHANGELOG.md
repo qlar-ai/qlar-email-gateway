@@ -7,6 +7,8 @@ release version and is listed per release.
 
 ## [Unreleased]
 
+## [0.2.2] — 2026-12-02
+
 Protocol 2 (unchanged; the new fields of a poll are additive, and a Qlar that does not know them
 ignores them).
 
